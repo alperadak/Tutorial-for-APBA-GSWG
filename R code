@@ -1,0 +1,352 @@
+# ====================================================================
+# PROJECT: DTA ➜ BLUP/BLUE ➜ GWAS (GAPIT) ➜ Plots
+# AUTHOR:  Alper Adak
+# DATE:    24/8/2025
+# ====================================================================
+
+# --- 0) Clean Environment -----------------------------------------------------
+rm(list = ls()); gc()
+
+# --- 1) Packages --------------------------------------------------------------
+req_pkgs <- c(
+  "nlme","lme4","car","MuMIn",
+  "dplyr","ggplot2","ggrepel","tibble","tidyr","readr","ggpubr",
+  "RColorBrewer"
+)
+
+to_install <- setdiff(req_pkgs, rownames(installed.packages()))
+if (length(to_install)) install.packages(to_install, dependencies = TRUE)
+invisible(lapply(req_pkgs, library, character.only = TRUE))
+
+# --- 2) FOLDERS & FILES (SET YOUR DIRECTORY HERE) -----------------------------
+# >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
+# CHANGE ONLY THIS ROOT LINE TO YOUR FOLDER:
+ROOT <- "E:/Tutorial"   # <-- set your directory here
+# <<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<
+
+# subfolders
+DIR_GLMD <- file.path(ROOT, "GLM_demo")
+DIR_FCPU <- file.path(ROOT, "FarmCPU")
+DIR_BLNK <- file.path(ROOT, "Blink")
+
+# ensure folders exist
+invisible(dir.create(ROOT,   showWarnings = FALSE, recursive = TRUE))
+invisible(dir.create(DIR_GLMD, showWarnings = FALSE, recursive = TRUE))
+invisible(dir.create(DIR_FCPU, showWarnings = FALSE, recursive = TRUE))
+invisible(dir.create(DIR_BLNK, showWarnings = FALSE, recursive = TRUE))
+
+# input files
+F_PHENO   <- file.path(ROOT, "Pheno.csv")
+F_HMP     <- file.path(ROOT, "hapmapYYC_Filtered.hmp.txt")
+F_PCA     <- file.path(ROOT, "PCA.csv")
+F_POP     <- file.path(ROOT, "Pop.csv")
+
+# output files
+F_BLUE_BLUP <- file.path(ROOT, "Pheno.BLUE.BLUP.txt")
+
+# --- 3) Import Phenotype & Type Coercions ------------------------------------
+df <- read.csv(F_PHENO)
+df <- df %>%
+  mutate(
+    Range    = as.factor(Range),
+    Row      = as.factor(Row),
+    Rep      = as.factor(Rep),
+    Pedigree = as.factor(Pedigree),
+    DTA      = as.numeric(DTA),
+    DTS      = as.numeric(DTS),
+    PHT      = as.numeric(PHT)
+  )
+
+# quick checks
+head(df); str(df)
+
+# --- 4) Heatmaps --------------------------------------------------------------
+p_heat1 <- ggplot(df, aes(x = Range, y = Row, fill = DTA)) +
+  geom_tile(color = "white") +
+  scale_fill_viridis_c(option = "plasma") +
+  labs(title = "Heatmap of DTA by Range and Row", x = "Range", y = "Row", fill = "DTA (days)") +
+  theme(panel.grid = element_blank(), axis.text.x = element_text(angle = 90, vjust = 0.5)) +
+  facet_wrap(~Rep, scales = "free_x")
+
+p_heat2 <- ggplot(df, aes(x = Range, y = Row, fill = DTA)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = Pedigree), size = 3, color = "white") +
+  scale_fill_viridis_c(option = "viridis") +
+  labs(title = "Heatmap of DTA with Pedigree Labels", x = "Range", y = "Row", fill = "DTA (days)") +
+  theme(panel.grid = element_blank(), axis.text.x = element_text(angle = 90, vjust = 0.5)) +
+  facet_wrap(~Rep, scales = "free_x")
+
+print(p_heat1)
+print(p_heat2)
+
+# --- 5) Histogram & QQ --------------------------------------------------------
+hist(df$DTA, main = "Histogram of DTA", xlab = "DTA (days)", col = "skyblue", border = "white")
+car::qqPlot(df$DTA, main = "QQ Plot of DTA")
+
+# --- 6) LMM: BLUPs (random Pedigree) -----------------------------------------
+# Include Range/Row/Rep as random blocks if they are random; switch as needed.
+fit_blup <- lmer(DTA ~ (1|Pedigree) + (1|Range) + (1|Row), data = df, REML = TRUE)
+
+# RMSE (residual SD)
+rmse_value <- sigma(fit_blup)
+
+# R2 (conditional)
+R2c <- round(MuMIn::r.squaredGLMM(fit_blup)[,"R2c"], 3)
+
+# Variance components & H2
+VC <- as.data.frame(VarCorr(fit_blup))
+VC$Percent <- round(VC$vcov / sum(VC$vcov) * 100, 2)
+
+nRep <- n_distinct(df$Rep)
+Vg   <- VC$vcov[VC$grp == "Pedigree"]
+Ve   <- VC$vcov[VC$grp == "Residual"]
+H2   <- round(Vg / (Vg + (Ve / nRep)), 3)
+
+VC <- VC %>% mutate(RMSE = rmse_value, Heritability = H2, R_squared_c = R2c, Trait = "DTA")
+VC
+
+# Extract BLUPs
+G.BLUP <- coef(fit_blup)$Pedigree %>%
+  as.data.frame() %>%
+  tibble::rownames_to_column("Pedigree") %>%
+  rename(DTA.BLUP = `(Intercept)`)
+
+head(G.BLUP)
+
+# --- 7) LMM: BLUEs (Pedigree fixed) ------------------------------------------
+fit_blue <- lmer(DTA ~ Pedigree + (1|Range) + (1|Row), data = df, REML = TRUE)
+Intercept <- fixef(fit_blue)[1]
+
+G.BLUE <- (fixef(fit_blue)[-1] + Intercept) %>%
+  as.data.frame() %>%
+  setNames("DTA.BLUE") %>%
+  tibble::rownames_to_column("Pedigree") %>%
+  mutate(Pedigree = sub("^Pedigree[_]?", "", Pedigree))
+
+head(G.BLUE)
+
+# --- 8) Combine & Export ------------------------------------------------------
+G.COMB <- full_join(G.BLUP, G.BLUE, by = "Pedigree")
+head(G.COMB)
+
+write.table(G.COMB, F_BLUE_BLUP, sep = "\t", row.names = FALSE, quote = FALSE)
+
+# Correlation & scatter
+cor_value <- suppressWarnings(cor(G.COMB$DTA.BLUP, G.COMB$DTA.BLUE, method = "pearson", use = "complete.obs"))
+cor_value
+
+ggplot(G.COMB, aes(x = DTA.BLUP, y = DTA.BLUE)) +
+  geom_point(color = "steelblue", size = 3) +
+  ggpubr::stat_cor(method = "pearson", aes(label = paste(..r.label.., ..p.label.., sep = "~`,`~"))) +
+  labs(title = "Correlation between DTA.BLUP and DTA.BLUE", x = "DTA.BLUP", y = "DTA.BLUE")
+
+summary(G.COMB$DTA.BLUP); summary(G.COMB$DTA.BLUE)
+
+# ====================================================================
+#                           GWAS (GAPIT)
+# ====================================================================
+
+# --- 9) Load GAPIT ------------------------------------------------------------
+source("http://zzlab.net/GAPIT/GAPIT.library.R")
+source("http://zzlab.net/GAPIT/gapit_functions.txt")
+
+# --- 10) Read HapMap & Phenotype (BLUE/BLUP) ---------------------------------
+hapmap <- read.table(F_HMP, sep = "\t", header = TRUE, check.names = FALSE)
+pheno  <- read.table(F_BLUE_BLUP, sep = "\t", header = TRUE, check.names = FALSE)
+
+# common genotypes
+common <- intersect(pheno$Pedigree, colnames(hapmap))
+length(common)
+
+# subset phenotype & hapmap
+pheno_subset <- pheno %>% filter(Pedigree %in% common)
+
+hapmap_subset <- cbind(
+  hapmap[, 1:11],
+  hapmap[, common, drop = FALSE]
+)
+
+# Some GAPIT wrappers expect column names as first row (excel-like); keep your variant if required:
+hapmap_subsett <- rbind(colnames(hapmap_subset), hapmap_subset)
+
+# quick checks
+head(pheno_subset, 3); head(hapmap_subset[,1:15], 3)
+
+# --- 11) GAPIT: GLM -----------------------------------------------------------
+setwd(DIR_GLMD)
+myGAPIT_GLM <- GAPIT(
+  Y = pheno_subset,   # expects first col = taxa ID (Pedigree), second = trait
+  G = hapmap_subsett, # your prepared HapMap-like matrix with header row appended
+  PCA.total = 3,
+  model = "GLM",
+  Random.model = FALSE
+)
+
+# --- 12) GAPIT: FarmCPU -------------------------------------------------------
+setwd(DIR_FCPU)
+myGAPIT_FCPU <- GAPIT(
+  Y = pheno_subset,
+  G = hapmap_subsett,
+  model = "FarmCPU",
+  Random.model = FALSE
+)
+
+# --- 13) GAPIT: BLINK ---------------------------------------------------------
+setwd(DIR_BLNK)
+myGAPIT_BLINK <- GAPIT(
+  Y = pheno_subset,
+  G = hapmap_subsett,
+  model = "Blink",
+  Random.model = FALSE
+)
+
+# --- 14) Post-GWAS: Read Results & Manhattan/SNP density ---------------------
+# Example: point to the GLM results file GAPIT writes; adjust name if needed.
+gwas_glm_file <- file.path(DIR_GLMD, "GAPIT.Association.GWAS_Results.GLM.DTA.BLUP(NYC).csv")
+gwas.out <- read.csv(gwas_glm_file, check.names = FALSE)
+head(gwas.out)
+
+# SNP density heatmap
+bin_size <- 1e6
+snp_density <- gwas.out %>%
+  mutate(bin = floor(Pos / bin_size) * bin_size) %>%
+  count(Chr, bin, name = "N")
+
+ggplot(snp_density, aes(x = bin/1e6, y = as.factor(Chr), fill = N)) +
+  geom_tile() +
+  scale_fill_gradient(name = "No. of SNPs", low = "cyan", high = "red") +
+  labs(x = "Position (Mb)", y = "Chromosome") +
+  theme_bw() +
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5),
+        panel.grid = element_blank())
+
+# Bonferroni
+bonf_thresh <- -log10(0.05 / nrow(gwas.out))
+bonf_thresh
+
+# Manhattan (white bg)
+ggplot(gwas.out, aes(x = Pos/1e6, y = -log10(P.value), color = as.factor(Chr))) +
+  geom_point(alpha = 0.75, size = 2) +
+  geom_hline(yintercept = bonf_thresh, color = "black", linetype = "dashed") +
+  scale_color_manual(values = rep(c("steelblue","darkorange"), length(unique(gwas.out$Chr)))) +
+  facet_grid(~Chr, scales = "free_x", space = "free_x") +
+  labs(x = "Position (Mb)", y = expression(-log[10](italic(P)))) +
+  theme(legend.position = "none", panel.grid = element_blank(),
+        panel.spacing = unit(0.1, "lines"), panel.background = element_blank())
+
+# Manhattan (black bg)
+ggplot(gwas.out, aes(x = Pos/1e6, y = -log10(P.value), color = as.factor(Chr))) +
+  geom_point(alpha = 0.75, size = 2.5) +
+  geom_hline(yintercept = bonf_thresh, color = "white", linetype = "dashed") +
+  scale_color_manual(values = rep(c("steelblue","orange"), length(unique(gwas.out$Chr)))) +
+  facet_grid(~Chr, scales = "free_x", space = "free_x") +
+  labs(
+    x = "Position (Mb)",
+    y = expression(-log[10](italic(P))),
+    title = "Manhattan Plot (Black Background)"
+  ) +
+  theme(
+    legend.position = "none",
+    panel.grid = element_blank(),
+    panel.spacing = unit(0.1, "lines"),
+    panel.background = element_rect(fill = "black", color = NA),
+    plot.background  = element_rect(fill = "black", color = NA),
+    strip.background = element_rect(fill = "black", color = NA),
+    strip.text = element_text(color = "white"),
+    axis.text = element_text(color = "white"),
+    axis.title = element_text(color = "white"),
+    plot.title = element_text(color = "white", hjust = 0.5)
+  )
+
+# ====================================================================
+#                        PCA + Candidate SNP Boxplots
+# ====================================================================
+
+# --- 15) PCA scatter ----------------------------------------------------------
+pca_df <- read.csv(F_PCA)
+pca_df <- pca_df[!pca_df$Geno %in% c("B73.1","Y089","Y062","Y081","Y438","Y418","Y240","Y433","Y413","Y082"), ]
+
+label_pops <- c("NC356","Ki3","LH82","LAMA","Tx740","B73")
+color_map <- c(
+  "NC356"="red","Ki3"="blue","LH82"="green","LAMA"="purple",
+  "Tx740"="orange","B73"="brown",
+  "Ki3/NC356"="green","LH82/LAMA"="magenta","Tx740/NC356"="gold"
+)
+
+pca_df <- pca_df %>%
+  mutate(Group = ifelse(Pop %in% label_pops, "Parent", Pop))
+
+ggplot(pca_df, aes(x = EV1, y = EV2, color = Group)) +
+  geom_point() +
+  geom_label_repel(
+    data = pca_df %>% dplyr::filter(Pop %in% label_pops),
+    aes(label = Pop), box.padding = 0.35, point.padding = 0.5, segment.color = 'grey50'
+  ) +
+  scale_color_manual(values = color_map) +
+  theme_bw() +
+  labs(color = "RIL \npopulation") +
+  scale_x_continuous("PCA1 (27.30%)") +
+  scale_y_continuous("PCA2 (8.96%)")
+
+# --- 16) Candidate SNP → Boxplots by Allele ----------------------------------
+# (Example: top on Chr 8)
+chr8_data <- dplyr::filter(gwas.out, Chr == 8)
+top_chr8   <- chr8_data[which.max(-log10(chr8_data$P.value)), ]
+top_chr8
+
+# build allele table for the top SNP
+hapmap_top_chr8_df <- hapmap %>%
+  dplyr::filter(rs == top_chr8$SNP) %>%
+  t() %>%
+  as.data.frame(stringsAsFactors = FALSE) %>%
+  tibble::rownames_to_column("PedigreeRaw")
+
+# drop first 11 meta rows, rename
+hapmap_top_chr8_df <- hapmap_top_chr8_df %>%
+  dplyr::slice(-(1:11)) %>%
+  dplyr::rename(Allele = V1) %>%
+  dplyr::mutate(Pedigree = PedigreeRaw) %>%
+  dplyr::select(Pedigree, Allele)
+
+# join with phenotype and pop
+pheno_data <- read.table(F_BLUE_BLUP, header = TRUE)
+pop_df     <- read.csv(F_POP)
+
+combined_df <- pheno_data %>%
+  left_join(pop_df, by = "Pedigree") %>%
+  left_join(hapmap_top_chr8_df, by = "Pedigree")
+
+y_only <- combined_df %>% dplyr::filter(grepl("^Y", Pedigree))
+allele_title <- paste0("Chr", top_chr8$Chr, "_", top_chr8$Pos)
+
+ggplot(y_only, aes(x = Allele, y = DTA.BLUP, fill = Allele)) +
+  geom_boxplot() +
+  labs(x = paste(allele_title, "Allele"), y = "DTA.BLUP",
+       title = paste("Distribution of DTA.BLUP by", allele_title, "Allele (Y-lines)")) +
+  facet_grid(~Pop)
+
+# with Wilcoxon p-value (formatted) and stars
+ggplot(y_only, aes(x = Allele, y = DTA.BLUP, fill = Allele)) +
+  geom_boxplot() +
+  ggpubr::stat_compare_means(
+    method = "wilcox.test",
+    label  = "p.format",
+    label.x = 1.3,
+    label.y = max(y_only$DTA.BLUP, na.rm = TRUE) + 1
+  ) +
+  labs(x = paste(allele_title, "Allele"), y = "DTA.BLUP",
+       title = paste("Distribution of DTA.BLUP by", allele_title, "Allele (Y-lines)")) +
+  facet_grid(~Pop)
+
+ggplot(y_only, aes(x = Allele, y = DTA.BLUP, fill = Allele)) +
+  geom_boxplot() +
+  ggpubr::stat_compare_means(
+    method = "wilcox.test",
+    label  = "p.signif",
+    label.x = 1.3,
+    label.y = max(y_only$DTA.BLUP, na.rm = TRUE) + 1
+  ) +
+  labs(x = paste(allele_title, "Allele"), y = "DTA.BLUP",
+       title = paste("Distribution of DTA.BLUP by", allele_title, "Allele (Y-lines)")) +
+  facet_grid(~Pop)
+
